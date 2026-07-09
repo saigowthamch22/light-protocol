@@ -1,15 +1,23 @@
 import { getConfig, getPayer, setAnchorProvider, setConfig } from "./utils";
+import { bootstrapSurfpoolGenesis } from "./surfpoolBootstrap";
+import { getSurfpoolArgs, surfpoolWsPort } from "./surfpoolArgs";
+import { programFilePath, programsDirPath } from "./programPaths";
+import { SYSTEM_PROGRAMS } from "./systemPrograms";
 import {
-  BASE_PATH,
-  LIGHT_ACCOUNT_COMPRESSION_TAG,
-  LIGHT_COMPRESSED_TOKEN_TAG,
-  LIGHT_PROTOCOL_PROGRAMS_DIR_ENV,
-  LIGHT_REGISTRY_TAG,
-  LIGHT_SYSTEM_PROGRAM_TAG,
-  SPL_NOOP_PROGRAM_TAG,
+  SURFPOOL_PATCH_ID,
   SURFPOOL_RELEASE_TAG,
+  SURFPOOL_REPO_NAME,
+  SURFPOOL_REPO_OWNER,
   SURFPOOL_VERSION,
 } from "./constants";
+import {
+  buildPatchedSurfpoolBinary,
+  getInstalledSurfpoolPatchId,
+  getInstalledSurfpoolVersion,
+  getSurfpoolBinDir,
+  getSurfpoolBinaryPath,
+  surfpoolNeedsParentSlotPatch,
+} from "./surfpoolInstall";
 import fs from "fs";
 import path from "path";
 import os from "os";
@@ -32,34 +40,9 @@ import {
 import { Connection, PublicKey } from "@solana/web3.js";
 import { execSync } from "child_process";
 
-type Program = { id: string; name?: string; tag?: string; path?: string };
-export const SYSTEM_PROGRAMS: Program[] = [
-  {
-    id: "noopb9bkMVfRPU8AsbpTUg8AQkHtKwMYZiFUjNRtMmV",
-    name: "spl_noop.so",
-    tag: SPL_NOOP_PROGRAM_TAG,
-  },
-  {
-    id: "SySTEM1eSU2p4BGQfQpimFEWWSC1XDFeun3Nqzz3rT7",
-    name: "light_system_program_pinocchio.so",
-    tag: LIGHT_SYSTEM_PROGRAM_TAG,
-  },
-  {
-    id: "cTokenmWW8bLPjZEBAUgYy3zKxQZW6VKi7bqNFEVv3m",
-    name: "light_compressed_token.so",
-    tag: LIGHT_COMPRESSED_TOKEN_TAG,
-  },
-  {
-    id: "compr6CUsB5m2jS4Y3831ztGSTnDpnKJTKS95d64XVq",
-    name: "account_compression.so",
-    tag: LIGHT_ACCOUNT_COMPRESSION_TAG,
-  },
-  {
-    id: "Lighton6oQpVkeewmo2mcPTQQp7kYHr4fWpAgJyEmDX",
-    name: "light_registry.so",
-    tag: LIGHT_REGISTRY_TAG,
-  },
-];
+export { SYSTEM_PROGRAMS } from "./systemPrograms";
+export { programFilePath, programsDirPath } from "./programPaths";
+export { getSurfpoolArgs } from "./surfpoolArgs";
 
 // Programs to clone from devnet/mainnet (the three core Light programs)
 const PROGRAMS_TO_CLONE = [
@@ -206,8 +189,6 @@ export async function initTestEnv({
       useSurfpool,
       additionalAccountDirs,
     });
-    // Surfpool only supports JSON-RPC POST, not GET /health.
-    await confirmRpcReadiness(`http://127.0.0.1:${rpcPort}`);
   } else {
     // We cannot await this promise directly because it will hang the process
     startTestValidator({
@@ -250,12 +231,12 @@ export async function initTestEnv({
       ? `http://127.0.0.1:${proverPort}`
       : undefined;
 
-    // Surfpool's first available block may not be slot 0.
-    // Query the RPC so Photon starts from the correct slot.
+    // Start Photon from the current chain tip (not getFirstAvailableBlock, which
+    // can lag behind surfpool's live slot and stall indexing).
     let startSlot: number | undefined;
     if (useSurfpool) {
       const conn = new Connection(`http://127.0.0.1:${rpcPort}`);
-      startSlot = await conn.getFirstAvailableBlock();
+      startSlot = await conn.getSlot();
     }
 
     await startIndexer(
@@ -269,35 +250,16 @@ export async function initTestEnv({
   }
 
   if (forester) {
-    if (!indexer || !prover) {
-      throw new Error("Forester requires both indexer and prover to be running");
+    if (!prover) {
+      throw new Error("Forester requires prover to be running");
     }
     try {
       const payer = getPayerForForester();
+      // `--skip-indexer` may defer Photon; forester only needs the URL at runtime.
+      const wsPort = surfpoolWsPort(validatorArgs, rpcPort ?? 8899);
       await startForester({
         rpcUrl: `http://127.0.0.1:${rpcPort}`,
-        wsRpcUrl: `ws://127.0.0.1:${rpcPort + 1}`,
-        indexerUrl: `http://127.0.0.1:${indexerPort}`,
-        proverUrl: `http://127.0.0.1:${proverPort}`,
-        payer,
-        foresterPort,
-        lightPdaPrograms,
-      });
-    } catch (error) {
-      console.error("Failed to start forester:", error);
-      throw error;
-    }
-  }
-
-  if (forester) {
-    if (!indexer || !prover) {
-      throw new Error("Forester requires both indexer and prover to be running");
-    }
-    try {
-      const payer = getPayerForForester();
-      await startForester({
-        rpcUrl: `http://127.0.0.1:${rpcPort}`,
-        wsRpcUrl: `ws://127.0.0.1:${rpcPort + 1}`,
+        wsRpcUrl: `ws://127.0.0.1:${wsPort}`,
         indexerUrl: `http://127.0.0.1:${indexerPort}`,
         proverUrl: `http://127.0.0.1:${proverPort}`,
         payer,
@@ -342,42 +304,6 @@ export async function initTestEnvIfNeeded({
       validatorArgs,
     });
   }
-}
-
-/*
- * Determines a path to which Light Protocol programs should be downloaded.
- *
- * If the `LIGHT_PROTOCOL_PROGRAMS_DIR` environment variable is set, the path
- * provided in it is used.
- *
- * Otherwise, the `bin` directory in the CLI internals is used.
- *
- * @returns {string} Directory path for Light Protocol programs.
- */
-export function programsDirPath(): string {
-  return (
-    process.env[LIGHT_PROTOCOL_PROGRAMS_DIR_ENV] ||
-    path.resolve(__dirname, BASE_PATH)
-  );
-}
-
-/*
- * Determines a patch to which the given program should be downloaded.
- *
- * If the `LIGHT_PROTOCOL_PROGRAMS_DIR` environment variable is set, the path
- * provided in it is used as a parent
- *
- * Otherwise, the `bin` directory in the CLI internals is used.
- *
- * @returns {string} Path for the given program.
- */
-export function programFilePath(programName: string): string {
-  const programsDir = process.env[LIGHT_PROTOCOL_PROGRAMS_DIR_ENV];
-  if (programsDir) {
-    return path.join(programsDir, programName);
-  }
-
-  return path.resolve(__dirname, path.join(BASE_PATH, programName));
 }
 
 export async function getSolanaArgs({
@@ -435,14 +361,14 @@ export async function getSolanaArgs({
       solanaArgs.push("--clone-upgradeable-program", program.id);
     } else {
       // Load program from local binary
-      const localFilePath = programFilePath(program.name!);
+      const localFilePath = programFilePath(program.name);
       if (program.name === "spl_noop.so" || downloadBinaries) {
         await downloadBinIfNotExists({
           localFilePath,
           dirPath,
           owner: "Lightprotocol",
           repoName: "light-protocol",
-          remoteFileName: program.name!,
+          remoteFileName: program.name,
           tag: program.tag,
         });
       }
@@ -500,116 +426,10 @@ export async function getSolanaArgs({
   return solanaArgs;
 }
 
-export async function getSurfpoolArgs({
-  additionalPrograms,
-  upgradeablePrograms,
-  skipSystemAccounts,
-  rpcPort,
-  gossipHost,
-  downloadBinaries = true,
-  additionalAccountDirs,
-}: {
-  additionalPrograms?: { address: string; path: string }[];
-  upgradeablePrograms?: {
-    address: string;
-    path: string;
-    upgradeAuthority: string;
-  }[];
-  skipSystemAccounts?: boolean;
-  rpcPort?: number;
-  gossipHost?: string;
-  downloadBinaries?: boolean;
-  additionalAccountDirs?: string[];
-}): Promise<Array<string>> {
-  const dirPath = programsDirPath();
-
-  const args = ["start", "--offline", "--no-tui", "--no-deploy", "--no-studio"];
-  args.push("--port", String(rpcPort));
-  args.push("--host", String(gossipHost));
-
-  // Load system programs
-  for (const program of SYSTEM_PROGRAMS) {
-    const localFilePath = programFilePath(program.name!);
-    if (program.name === "spl_noop.so" || downloadBinaries) {
-      await downloadBinIfNotExists({
-        localFilePath,
-        dirPath,
-        owner: "Lightprotocol",
-        repoName: "light-protocol",
-        remoteFileName: program.name!,
-        tag: program.tag,
-      });
-    }
-    args.push("--bpf-program", program.id, localFilePath);
-  }
-
-  // Load additional programs
-  if (additionalPrograms) {
-    for (const program of additionalPrograms) {
-      args.push("--bpf-program", program.address, program.path);
-    }
-  }
-
-  // Load upgradeable programs with full BPF upgradeable loader account layout
-  if (upgradeablePrograms) {
-    for (const program of upgradeablePrograms) {
-      args.push(
-        "--upgradeable-program",
-        program.address,
-        program.path,
-        program.upgradeAuthority,
-      );
-    }
-  }
-
-  // Load system accounts
-  if (!skipSystemAccounts) {
-    const accountsRelPath = "../../accounts";
-    const accountsPath = path.resolve(__dirname, accountsRelPath);
-    args.push("--account-dir", accountsPath);
-  }
-
-  // Load additional account directories
-  if (additionalAccountDirs) {
-    for (const accountDir of additionalAccountDirs) {
-      args.push("--account-dir", path.resolve(accountDir));
-    }
-  }
-
-  return args;
-}
-
 function getSurfpoolAssetName(): string {
   const platform = process.platform; // "darwin" | "linux"
   const arch = process.arch; // "arm64" | "x64"
   return `surfpool-${platform}-${arch}.tar.gz`;
-}
-
-function getSurfpoolBinDir(): string {
-  return path.join(os.homedir(), ".config", "light", "bin");
-}
-
-function getSurfpoolBinaryPath(): string {
-  return path.join(getSurfpoolBinDir(), "surfpool");
-}
-
-function getInstalledSurfpoolVersion(): string | null {
-  const binaryPath = getSurfpoolBinaryPath();
-
-  if (!fs.existsSync(binaryPath)) {
-    return null;
-  }
-
-  try {
-    const output = execSync(`"${binaryPath}" --version`, {
-      encoding: "utf-8",
-      timeout: 5000,
-    }).trim();
-    const match = output.match(/(\d+\.\d+\.\d+)/);
-    return match ? match[1] : null;
-  } catch {
-    return null;
-  }
 }
 
 async function downloadSurfpoolBinary(): Promise<void> {
@@ -629,8 +449,8 @@ async function downloadSurfpoolBinary(): Promise<void> {
   await downloadBinIfNotExists({
     localFilePath: binPath,
     dirPath,
-    owner: "Lightprotocol",
-    repoName: "surfpool",
+    owner: SURFPOOL_REPO_OWNER,
+    repoName: SURFPOOL_REPO_NAME,
     remoteFileName: assetName,
     tag: SURFPOOL_RELEASE_TAG,
   });
@@ -639,6 +459,18 @@ async function downloadSurfpoolBinary(): Promise<void> {
 async function ensureSurfpoolBinary(): Promise<string> {
   const binPath = getSurfpoolBinaryPath();
   const installedVersion = getInstalledSurfpoolVersion();
+  const installedPatchId = getInstalledSurfpoolPatchId();
+
+  if (surfpoolNeedsParentSlotPatch()) {
+    if (
+      installedVersion === SURFPOOL_VERSION &&
+      installedPatchId === SURFPOOL_PATCH_ID
+    ) {
+      return binPath;
+    }
+    await buildPatchedSurfpoolBinary();
+    return binPath;
+  }
 
   if (installedVersion === SURFPOOL_VERSION) {
     return binPath;
@@ -693,13 +525,10 @@ export async function startTestValidator({
 }) {
   if (useSurfpool) {
     const command = await ensureSurfpoolBinary();
-    const surfpoolArgs = await getSurfpoolArgs({
-      additionalPrograms,
-      upgradeablePrograms,
-      skipSystemAccounts,
+    const surfpoolArgs = getSurfpoolArgs({
       rpcPort,
       gossipHost,
-      additionalAccountDirs,
+      validatorArgs,
     });
 
     await killTestValidator(rpcPort);
@@ -707,6 +536,13 @@ export async function startTestValidator({
 
     console.log("Starting surfpool...");
     spawnBinary(command, surfpoolArgs, process.env);
+    await confirmRpcReadiness(`http://127.0.0.1:${rpcPort}`);
+    await bootstrapSurfpoolGenesis(`http://127.0.0.1:${rpcPort}`, {
+      skipSystemAccounts,
+      additionalPrograms,
+      upgradeablePrograms,
+      additionalAccountDirs,
+    });
   } else {
     const command = "solana-test-validator";
     const solanaArgs = await getSolanaArgs({

@@ -21,6 +21,7 @@
     "!/bin/proving-keys",
     "!/bin/prover-*",
     "/dist",
+    "/patches",
     "/test_bin",
     "./config.json",
     "/npm-shrinkwrap.json",

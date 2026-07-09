@@ -21,8 +21,14 @@ export const LIGHT_PROVER_PROCESS_NAME = "light-prover";
 export const INDEXER_PROCESS_NAME = "photon";
 export const FORESTER_PROCESS_NAME = "forester";
 
-export const SURFPOOL_VERSION = "1.1.1";
-export const SURFPOOL_RELEASE_TAG = "v1.1.1-light";
+// solana-foundation surfpool >= 1.4.0 (SBPF v3 / --features-all). Genesis accounts
+// and BPF programs are loaded post-start via surfnet cheatcodes (surfpoolBootstrap.ts).
+export const SURFPOOL_VERSION = "1.4.0";
+export const SURFPOOL_RELEASE_TAG = "v1.4.0";
+// Remove when upstream release includes parent_slot fix in confirm_current_block().
+export const SURFPOOL_PATCH_ID = "parent-slot-fix-1";
+export const SURFPOOL_REPO_OWNER = "solana-foundation";
+export const SURFPOOL_REPO_NAME = "surfpool";
 
 // PHOTON_VERSION, PHOTON_GIT_COMMIT, and PHOTON_GIT_REPO are auto-generated
 // from the external/photon submodule at build time. See photonVersion.generated.ts.
